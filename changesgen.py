@@ -23,14 +23,13 @@ import argparse
 import configparser
 import glob
 import logging as LOG
-import os
 import re
+import subprocess
 import tarfile
 import textwrap
 import time
 import urllib.parse
 from pathlib import Path
-from subprocess import PIPE, STDOUT, Popen
 
 import packaging.version as pv
 import requests
@@ -40,25 +39,60 @@ from docutils.core import publish_parts
 NEWRELEASES_API_KEY: str | None = None
 GITHUB_API_KEY: str | None = None
 
+# Changelog file names to look for in the tarball, in order of preference
+CHANGES_FILES = (
+    'NEWS',
+    'NEWS.adoc',
+    'NEWS.md',
+    'NEWS.rst',
+    'RELEASE.rst',
+    'releasenotes.rst',
+    'RELEASE_NOTES.rst',
+    'versionhistory.rst',
+    'HISTORY.rst',
+    'HISTORY.md',
+    'History.txt',
+    'CHANGES.md',
+    'CHANGES.rst',
+    'CHANGES.txt',
+    'CHANGES',
+    'CHANGELOG.md',
+    'change_log.md',
+    'CHANGELOG.rst',
+    'Changelog.txt',
+    'ChangeLog',
+)
 
-def parse_from_spec_file(path: Path) -> dict[str]:
+# line suffix -> markers: if a line ends with suffix, cut it at the last marker
+# e.g. "Foo bar (#123)", "Foo (:github-user:`x`)", "Foo :github-issue:`1`", "Foo [#1]"
+TRAILING_REFERENCES = (
+    (')\n', ('(#', '(:github-user:', '(:pr:')),
+    ('`\n', (':github-issue:`',)),
+    (']\n', ('[#',)),
+)
+
+
+def parse_from_spec_file(path: Path) -> dict[str, str]:
     """Parse the spec file and return a dictionary with relevant parts of information, like
     upstream home url, version numbers etc"""
     primary_spec = sorted(path.glob('*.spec'), key=lambda x: len(str(x)))
 
-    pkg_info: dict[str] = {}
+    pkg_info: dict[str, str] = {}
 
     if not primary_spec:
         return pkg_info
 
-    parsed_spec = Popen(
-        ('rpmspec', '-P', primary_spec[0]), stdout=PIPE, stderr=STDOUT, text=True
+    parsed_spec = subprocess.run(
+        ('rpmspec', '-P', primary_spec[0]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
     )
-    specfile = parsed_spec.communicate()[0].split('\n')
+    specfile = parsed_spec.stdout.split('\n')
 
     # did spec preprocessing fail?
     if parsed_spec.returncode > 0:
-        specfile = open(primary_spec[0], 'rt').readlines()
+        specfile = primary_spec[0].read_text().splitlines()
 
     for line in specfile:
         line = line.strip()
@@ -67,15 +101,14 @@ def parse_from_spec_file(path: Path) -> dict[str]:
             break
 
         rpmtag = line.partition(':')[0].lower()
+        line_value = line.split(' ')[-1]
 
         if rpmtag in ('source', 'source0'):
-            pkg_info['source'] = line.strip().split(' ')[-1]
+            pkg_info['source'] = line_value
         if rpmtag in ('name', 'version'):
-            pkg_info[rpmtag] = line.strip().split(' ')[-1]
+            pkg_info[rpmtag] = line_value
 
         if rpmtag in ('source', 'source0', 'url') and '://' in line:
-            line_value = line.strip().split(' ')[-1]
-
             for k, v in pkg_info.items():
                 line_value = line_value.replace('%{' + k + '}', v)
 
@@ -86,15 +119,13 @@ def parse_from_spec_file(path: Path) -> dict[str]:
                     f'https://github.com/{gh_url.netloc.partition(".")[0]}/{gh_url.path.strip("/")}'
                 )
 
-            if 'github.com' == gh_url.netloc:
+            if gh_url.netloc == 'github.com':
                 pkg_info['github_project'] = '/'.join(gh_url.path.split('/')[1:3])
 
     return pkg_info
 
 
 def req_addnewrelease(provider, path):
-    global NEWRELEASES_API_KEY
-
     resp = requests.post(
         'https://api.newreleases.io/v1/projects',
         headers={'X-Key': NEWRELEASES_API_KEY},
@@ -105,8 +136,6 @@ def req_addnewrelease(provider, path):
 
 
 def req_newreleases(path):
-    global NEWRELEASES_API_KEY
-
     LOG.debug(f'requesting newreleases: {path}')
     resp = requests.get(
         f'https://api.newreleases.io/v1/{path}', headers={'X-Key': NEWRELEASES_API_KEY}
@@ -117,38 +146,16 @@ def req_newreleases(path):
 
 def changes_to_text(changes):
     """El cheapo cleanup of changes lines"""
-    r: str = changes
-    r = r.replace('\\', '')
+    r = changes.replace('\\', '')
 
-    if r.endswith(')\n'):
-        # Change " Foo bar (#123)" into "Foo bar"
-        pr_title = r.rpartition('(#')[0]
-        if pr_title:
-            r = pr_title.strip() + '\n'
-        # Strip (:github-user:`xxx`)
-        pr_title: str = r.rpartition('(:github-user:')[0]
-        if pr_title:
-            r = pr_title.strip() + '\n'
-        # Strip (:pr:`xxxx`)
-        pr_title: str = r.rpartition('(:pr:')[0]
-        if pr_title:
-            r = pr_title.strip() + '\n'
-
-    if r.endswith('`\n'):
-        # Strip :github-issue:`1234`
-        pr_title = r.rpartition(':github-issue:`')[0]
-        if pr_title:
-            r = pr_title.strip() + '\n'
-
-    if r.endswith(']\n'):
-        # Change " Foo bar [#123]" into "Foo bar"
-        pr_title = r.rpartition('[#')[0]
-        if pr_title:
-            r = pr_title.strip() + '\n'
+    for suffix, markers in TRAILING_REFERENCES:
+        if r.endswith(suffix):
+            for marker in markers:
+                if pr_title := r.rpartition(marker)[0]:
+                    r = pr_title.strip() + '\n'
 
     if len(r) > 2:
-        while r.startswith('\t'):
-            r = r[1:]
+        r = r.lstrip('\t')
         if r.startswith('- '):
             r = r.partition(' ')[2]
         if m := re.match(r' *\* (.*)', r):
@@ -175,7 +182,6 @@ def md_to_text(md):
         r = r.strip(' \r\n')
         # Remove links
         r = re.sub(r'\[([^]]+)\]\([^)]+\)', '\\1', r)
-
         # Remove git commit identifiers
         r = re.sub(r' \([0-9a-f]+\)$', '', r)
         changes += changes_to_text(r + '\n') + '\n'
@@ -194,21 +200,15 @@ def rst_to_text(rst):
         'report_level': 5,
         'initial_header_level': 1,
     }
-    parts = publish_parts(
-        source=rst,
-        source_path=None,
-        destination_path=None,
-        writer='html',
-        settings_overrides=overrides,
-    )
-    html_body: str = str(parts['html_body'])
-    html_body = html_body.replace('\n', ' ')
+    parts = publish_parts(source=rst, writer='html', settings_overrides=overrides)
+    html_body = str(parts['html_body']).replace('\n', ' ')
+
     LOG.debug(f'rst_to_text: converted {rst} to {html_body}')
 
-    changes: str = ''
-    bs = BeautifulSoup(html_body, features='lxml')
-    for tag in bs.find_all('li'):
-        changes_text: str = tag.get_text()
+    changes = ''
+    for tag in BeautifulSoup(html_body, features='lxml').find_all('li'):
+        changes_text = tag.get_text()
+
         # Skip subsection titles
         if changes_text in ('Fixed', 'Added'):
             continue
@@ -234,15 +234,13 @@ def extract_changes_from_github_release(github_path, oldv, newv):
         LOG.error(f'GitHub Releases returned {resp.status_code}')
         return summary
 
-    resp = resp.json()
-    first = True
     start_relversion = pv.parse(newv)
     stop_relversion = pv.parse(oldv)
-    for release in resp:
+    for release in resp.json():
         if release['prerelease'] or release['draft']:
             continue
         release_version = release['tag_name']
-        if release_version[0] in ('r', 'v'):
+        if release_version[:1] in ('r', 'v'):
             release_version = release_version[1:]
 
         LOG.debug(f"checking '{release_version}' for '{oldv}'")
@@ -259,22 +257,19 @@ def extract_changes_from_github_release(github_path, oldv, newv):
                 break
         except pv.InvalidVersion:
             if release_version in (oldv, f'v{oldv}'):
-                LOG.debug('f stopping at {release_version}')
+                LOG.debug(f'stopping at {release_version}')
                 break
 
-        if 'body' in release and release['body']:
-            versionnote = release['body']
-            if first:
-                first = False
-            else:
+        if versionnote := release.get('body'):
+            if summary:
                 summary += '- '
             summary += f'update to {release_version}:\n'
             for line in (
                 BeautifulSoup(versionnote, features='lxml').get_text().split('\n')
             ):
-                if line in ("## What's Changed",):
+                if line == "## What's Changed":
                     continue
-                if line in ('## New Contributors',):
+                if line == '## New Contributors':
                     break
                 summary += md_to_text(line)
     return summary
@@ -286,33 +281,33 @@ def extract_changes_from_newreleases(github_path, oldv, newv):
 
     while True:
         status, resp = req_newreleases(f'projects/github/{github_path}/releases')
-        if status == 404:
-            status, _ = req_addnewrelease('github', github_path)
-            time.sleep(1)
-            if status >= 400:
-                break
-        else:
+        if status != 404:
+            break
+        status, _ = req_addnewrelease('github', github_path)
+        time.sleep(1)
+        if status >= 400:
             break
 
-    if 'code' in resp and resp['code'] > 200:
+    if resp.get('code', 0) > 200:
         print(f'ERROR: GitHub project path {github_path} is incorrect')
         return summary
 
     for release in resp['releases']:
         if release['version'] in (oldv, f'v{oldv}'):
             break
-        if 'has_note' in release:
-            _, versionnote = req_newreleases(
-                f'projects/github/{github_path}/releases/{release["version"]}/note'
-            )
-            if 'message' in versionnote:
-                summary += f'update to {release["version"]}:\n'
-                for line in (
-                    BeautifulSoup(versionnote['message'], features='lxml')
-                    .get_text()
-                    .split('\n')
-                ):
-                    summary += changes_to_text(line) + '\n'
+        if 'has_note' not in release:
+            continue
+        _, versionnote = req_newreleases(
+            f'projects/github/{github_path}/releases/{release["version"]}/note'
+        )
+        if 'message' in versionnote:
+            summary += f'update to {release["version"]}:\n'
+            for line in (
+                BeautifulSoup(versionnote['message'], features='lxml')
+                .get_text()
+                .split('\n')
+            ):
+                summary += changes_to_text(line) + '\n'
     return summary
 
 
@@ -322,31 +317,26 @@ def extract_update_section(oldv, newv, package_name, infile):
     We assume that the relevant part starts with {newv} somewhere isolated and ends
     with {oldv}. e.g. with other words we assume reverse chronological ordering."""
     inupdatesection = False
-    update_section: str = ''
-    if package_name.startswith('python-'):
-        package_name = package_name.partition('-')[2]
+    update_section = ''
+    package_name = package_name.removeprefix('python-').lower()
     for line in infile:
         if not isinstance(line, str):
-            line: str = line.decode(encoding='utf-8', errors='ignore')
+            line = line.decode(encoding='utf-8', errors='ignore')
         if inupdatesection:
-            stripped_line: str = line.strip(' \r\n()[]t*#-=:/`')
+            stripped_line = line.strip(' \t\r\n()[]*#-=:/`')
             if stripped_line:
                 # packagename oldversion (releasedate)
-                if stripped_line.lower().startswith(package_name.lower()):
+                if stripped_line.lower().startswith(package_name):
                     stripped_line = stripped_line.partition(' ')[2].strip()
                 if (
                     stripped_line.startswith(oldv)
-                    or stripped_line.startswith(f'{oldv}')
                     or stripped_line.lower().startswith(f'version {oldv}')
-                    or stripped_line.endswith(oldv)
-                    or stripped_line.endswith(f'{oldv}.0')
+                    or stripped_line.endswith((oldv, f'{oldv}.0'))
                     or ('release' in stripped_line.lower() and oldv in stripped_line)
                 ):
                     break
             update_section += line
-            continue
-
-        if not inupdatesection and newv in line:
+        elif newv in line:
             update_section += line
             inupdatesection = True
     return update_section
@@ -356,74 +346,54 @@ def extract_changes_from_tarball(package_information, oldv, newv):
     package_name = package_information['name']
     LOG.debug(f'looking for *{newv}*')
     for fname in glob.iglob(f'*{newv}*'):
-        if not ((Path.cwd() / fname).is_file() and tarfile.is_tarfile(fname)) :
+        if not (Path(fname).is_file() and tarfile.is_tarfile(fname)):
             continue
 
         with tarfile.open(fname) as source:
             LOG.debug(f'Scanning {fname}')
-            for candidate in (
-                'NEWS',
-                'NEWS.adoc',
-                'NEWS.md',
-                'NEWS.rst',
-                'RELEASE.rst',
-                'releasenotes.rst',
-                'RELEASE_NOTES.rst',
-                'versionhistory.rst',
-                'HISTORY.rst',
-                'HISTORY.md',
-                'History.txt',
-                'CHANGES.md',
-                'CHANGES.rst',
-                'CHANGES.txt',
-                'CHANGES',
-                'CHANGELOG.md',
-                'change_log.md',
-                'CHANGELOG.rst',
-                'Changelog.txt',
-                'ChangeLog',
-            ):
-                for finfo in source.getmembers():
-                    if not finfo.isfile():
+            members = [finfo.name for finfo in source.getmembers() if finfo.isfile()]
+            for candidate in CHANGES_FILES:
+                for name in members:
+                    if name.rpartition('/')[2].casefold() != candidate.casefold():
                         continue
-                    name = finfo.name
-                    if name.rpartition('/')[2].casefold() == candidate.casefold():
-                        LOG.debug(f'found changes file: {candidate}')
-                        update_section: str = extract_update_section(
-                            oldv, newv, package_name, source.extractfile(name)
+                    LOG.debug(f'found changes file: {candidate}')
+                    update_section = extract_update_section(
+                        oldv, newv, package_name, source.extractfile(name)
+                    )
+                    extension = name.rpartition('.')[2].lower()
+                    if extension == 'rst':
+                        changes = rst_to_text(rst=update_section)
+                    elif extension in ('md', 'adoc'):
+                        changes = md_to_text(update_section)
+                    else:
+                        changes = ''.join(
+                            changes_to_text(line).rstrip() + '\n'
+                            for line in update_section.split('\n')
                         )
-                        changes: str = ''
-                        if name.rpartition('.')[2].lower() in ('rst',):
-                            changes = rst_to_text(rst=update_section)
-                        elif name.rpartition('.')[2].lower() in ('md', 'adoc'):
-                            changes = md_to_text(update_section)
-                        else:
-                            for line in update_section.split('\n'):
-                                changes += changes_to_text(line).rstrip() + '\n'
 
-                        changes = changes.rstrip() + '\n'
-                        if len(changes) > 4:
-                            print(f'update to {newv}:\n{"".join(changes)}')
-                            return True
+                    changes = changes.rstrip() + '\n'
+                    if len(changes) > 4:
+                        print(f'update to {newv}:\n{changes}')
+                        return True
     return False
 
 
 def main():
     """Main function"""
+    global NEWRELEASES_API_KEY, GITHUB_API_KEY
 
-    with open(os.path.expanduser('~/.config/changesgenrc'), encoding='utf8') as f:
-        global NEWRELEASES_API_KEY, GITHUB_API_KEY
+    with open(Path('~/.config/changesgenrc').expanduser(), encoding='utf8') as f:
         c = configparser.ConfigParser(strict=False)
         c.read_file(f)
-        NEWRELEASES_API_KEY = c['DEFAULT'].get('newreleases_api_key', None)
-        GITHUB_API_KEY = c['DEFAULT'].get('github_api_key', None)
+    NEWRELEASES_API_KEY = c['DEFAULT'].get('newreleases_api_key')
+    GITHUB_API_KEY = c['DEFAULT'].get('github_api_key')
 
     parse = argparse.ArgumentParser(
         description='Generate OSC vc changes', exit_on_error=False
     )
     parse.add_argument('-d', '--debug', action='store_true')
-    parse.add_argument('old', metavar='oldv', type=str, help='Old version', nargs='?')
-    parse.add_argument('new', metavar='newv', type=str, help='New version', nargs='?')
+    parse.add_argument('old', metavar='oldv', help='Old version', nargs='?')
+    parse.add_argument('new', metavar='newv', help='New version', nargs='?')
 
     args = parse.parse_args()
 
@@ -438,17 +408,15 @@ def main():
 
     oldv = newv = package_information['version']
 
-    if os.path.exists('.osc'):
+    osc_sources = Path.cwd() / '.osc'
+    if osc_sources.exists():
         # Sources are in different location depending on osc version
-        osc_sources: Path = Path.cwd() / '.osc'
         if (osc_sources / 'sources').is_dir():
             osc_sources = osc_sources / 'sources'
-        old_package_information = parse_from_spec_file(osc_sources)
-        oldv = old_package_information['version']
+        oldv = parse_from_spec_file(osc_sources)['version']
 
     if oldv == newv:
-        oldv = args.old
-        newv = args.new
+        oldv, newv = args.old, args.new
 
     if extract_changes_from_tarball(package_information, oldv, newv):
         return
@@ -458,16 +426,13 @@ def main():
         return
 
     summary = None
-    if 'github_project' in package_information:
-        summary = extract_changes_from_github_release(
-            package_information['github_project'], oldv, newv
-        )
+    if github_project := package_information.get('github_project'):
+        summary = extract_changes_from_github_release(github_project, oldv, newv)
         if not summary and NEWRELEASES_API_KEY:
-            summary = extract_changes_from_newreleases(
-                package_information['github_project'], oldv, newv
-            )
+            summary = extract_changes_from_newreleases(github_project, oldv, newv)
     if summary and len(summary) > 5:
         print(summary)
 
 
-main()
+if __name__ == '__main__':
+    main()
