@@ -269,7 +269,9 @@ def extract_changes_from_github_release(github_path, oldv, newv):
             ):
                 if line == "## What's Changed":
                     continue
-                if line == '## New Contributors':
+                if line.strip().startswith('Released on'):
+                    continue
+                if line.strip().startswith(('## New Contributors', '### Contributors')):
                     break
                 summary += md_to_text(line)
     return summary
